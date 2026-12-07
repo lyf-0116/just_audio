@@ -929,6 +929,143 @@ void runTests() {
     await player.dispose();
   });
 
+  test('playlist current index tracks the playing source on delete',
+      () async {
+    // Reproduces the scenario where an item before the currently playing item
+    // is deleted. The cursor must keep pointing at the same playing source so
+    // that the highlighted row, notification title and "next" all stay in
+    // sync with the audio that is actually audible.
+    for (var run = 0; run < 2; run++) {
+      final sources = List.generate(
+        5,
+        (i) => AudioSource.uri(
+          Uri.parse('https://baz.baz/$i.mp3'),
+          tag: 'track-$i',
+        ),
+      );
+      final playlist = ConcatenatingAudioSource(children: sources);
+      final player = AudioPlayer();
+      await player.setAudioSource(playlist);
+      await player.seek(Duration.zero, index: 2);
+      final playingSource = player.sequenceState.currentSource;
+      expect(playingSource, equals(sources[2]));
+
+      // Delete an item before the currently playing item.
+      await playlist.removeAt(0);
+      // The same source is still audible, and the cursor now sits at index 1.
+      expect(player.sequenceState.currentSource, equals(playingSource));
+      expect(player.sequenceState.currentIndex, equals(1));
+      expect(player.sequence[player.sequenceState.currentIndex!],
+          equals(playingSource));
+
+      // "Next" must advance to the source after the one that is still playing,
+      // not skip an item.
+      await player.seekToNext();
+      expect(player.sequenceState.currentSource?.tag, equals('track-3'));
+      expect(player.sequenceState.currentIndex, equals(2));
+      await player.dispose();
+    }
+  });
+
+  test('playlist current index tracks the playing source on move', () async {
+    final sources = List.generate(
+      5,
+      (i) => AudioSource.uri(
+        Uri.parse('https://baz.baz/move-$i.mp3'),
+        tag: 'move-$i',
+      ),
+    );
+    final playlist = ConcatenatingAudioSource(children: sources);
+    final player = AudioPlayer();
+    await player.setAudioSource(playlist);
+    await player.seek(Duration.zero, index: 2);
+    final playingSource = player.sequenceState.currentSource;
+
+    // Drag the currently playing item from index 2 to the end.
+    await playlist.move(2, playlist.length - 1);
+    expect(playlist.sequence.map((s) => s.tag as String?),
+        equals(['move-0', 'move-1', 'move-3', 'move-4', 'move-2']));
+    expect(player.sequenceState.currentSource, equals(playingSource));
+    expect(player.sequenceState.currentIndex, equals(4));
+    expect(player.sequenceState.currentSource!.tag, equals('move-2'));
+
+    // Move an item before the playing source; the cursor follows the source.
+    await playlist.move(0, 1);
+    expect(player.sequenceState.currentSource, equals(playingSource));
+    expect(player.sequenceState.currentIndex, equals(4));
+
+    // Moving an unrelated item must never reload the audible item.
+    final beforeReload = player.sequenceState.currentSource;
+    await playlist.move(0, 2);
+    expect(player.sequenceState.currentSource, same(beforeReload));
+    await player.dispose();
+  });
+
+  test('playlist mutation keeps loop one on the playing source', () async {
+    final sources = List.generate(
+      4,
+      (i) => AudioSource.uri(
+        Uri.parse('https://baz.baz/loopone-$i.mp3'),
+        tag: 'loopone-$i',
+      ),
+    );
+    final playlist = ConcatenatingAudioSource(children: sources);
+    final player = AudioPlayer();
+    await player.setAudioSource(playlist);
+    await player.setLoopMode(LoopMode.one);
+    await player.seek(Duration.zero, index: 2);
+    final playingSource = player.sequenceState.currentSource;
+
+    // With single-track loop enabled, deleting an earlier item must keep the
+    // cursor on the same source and the loop must still target that source.
+    await playlist.removeAt(0);
+    expect(player.loopMode, equals(LoopMode.one));
+    expect(player.sequenceState.currentSource, equals(playingSource));
+    expect(player.sequenceState.currentIndex, equals(1));
+    expect(player.nextIndex, equals(1));
+    for (var mockPlayer in mock._players.values) {
+      await mockPlayer._autoAdvance();
+    }
+    expect(player.sequenceState.currentSource, equals(playingSource));
+    expect(player.sequenceState.currentIndex, equals(1));
+    await player.dispose();
+  });
+
+  test('playlist mutation keeps auto-advance and loop one working', () async {
+    final sources = List.generate(
+      4,
+      (i) => AudioSource.uri(
+        Uri.parse('https://baz.baz/loop-$i.mp3'),
+        tag: 'loop-$i',
+      ),
+    );
+    final playlist = ConcatenatingAudioSource(children: sources);
+    final player = AudioPlayer();
+    await player.setAudioSource(playlist);
+    await player.seek(Duration.zero, index: 1);
+    final playingSource = player.sequenceState.currentSource;
+
+    // Delete the item before the playing source, then let it naturally
+    // complete. Auto-advance must continue onto the next surviving source.
+    await playlist.removeAt(0);
+    expect(player.sequenceState.currentSource, equals(playingSource));
+    expect(player.sequenceState.currentIndex, equals(0));
+    for (var mockPlayer in mock._players.values) {
+      await mockPlayer._autoAdvance();
+    }
+    expect(player.sequenceState.currentSource?.tag, equals('loop-2'));
+    expect(player.sequenceState.currentIndex, equals(1));
+
+    // Single-track loop must still repeat the same source after completion.
+    await player.setLoopMode(LoopMode.one);
+    for (var mockPlayer in mock._players.values) {
+      await mockPlayer._autoAdvance();
+    }
+    expect(player.sequenceState.currentSource?.tag, equals('loop-2'));
+    expect(player.sequenceState.currentIndex, equals(1));
+    await player.dispose();
+  });
+
   test('setClip', () async {
     final player = AudioPlayer();
     final duration1 = await player.setUrl('https://bar.bar/foo.mp3');
@@ -1793,6 +1930,10 @@ class MockAudioPlayer extends AudioPlayerPlatform {
   final dataMessageController = StreamController<PlayerDataMessage>();
   final AudioLoadConfigurationMessage? audioLoadConfiguration;
   AudioSourceMessage? _audioSource;
+  // Mirrors the platform queue of media item ids so that the current item can
+  // be tracked by identity across insert/remove/move, like ExoPlayer and
+  // AVQueuePlayer do.
+  final List<String> _mediaItemIds = [];
   ProcessingStateMessage _processingState = ProcessingStateMessage.idle;
   Duration _updatePosition = Duration.zero;
   DateTime _updateTime = DateTime.now();
@@ -1859,6 +2000,9 @@ class MockAudioPlayer extends AudioPlayerPlatform {
     final loadRequest = _loadRequest = MockLoadRequest();
     final playlist =
         request.audioSourceMessage as ConcatenatingAudioSourceMessage;
+    _mediaItemIds
+      ..clear()
+      ..addAll(_expandSequence(playlist));
     if (playlist.children.isEmpty) return LoadResponse(duration: null);
     final audioSource = playlist.children.first;
     _processingState = ProcessingStateMessage.loading;
@@ -1944,7 +2088,7 @@ class MockAudioPlayer extends AudioPlayerPlatform {
 
   Future<void> _autoAdvance() async {
     _setPosition(Duration.zero);
-    if (_loopMode == LoopModeMessage.off) {
+    if (_loopMode == LoopModeMessage.off && _index != null) {
       _index = _index! + 1;
     }
     _broadcastPlaybackEvent();
@@ -2018,22 +2162,88 @@ class MockAudioPlayer extends AudioPlayerPlatform {
   @override
   Future<ConcatenatingInsertAllResponse> concatenatingInsertAll(
       ConcatenatingInsertAllRequest request) async {
-    // TODO
+    final index = min(request.index, _mediaItemIds.length);
+    _mediaItemIds
+        .insertAll(index, request.children.expand(_expandSequence));
+    _syncIndexToQueue();
     return ConcatenatingInsertAllResponse();
   }
 
   @override
   Future<ConcatenatingMoveResponse> concatenatingMove(
       ConcatenatingMoveRequest request) async {
-    // TODO
+    if (request.currentIndex < 0 ||
+        request.currentIndex >= _mediaItemIds.length) {
+      return ConcatenatingMoveResponse();
+    }
+    final newIndex = min(request.newIndex, _mediaItemIds.length - 1);
+    _mediaItemIds.insert(
+        newIndex, _mediaItemIds.removeAt(request.currentIndex));
+    _syncIndexToQueue();
     return ConcatenatingMoveResponse();
   }
 
   @override
   Future<ConcatenatingRemoveRangeResponse> concatenatingRemoveRange(
       ConcatenatingRemoveRangeRequest request) async {
-    // TODO
+    if (request.startIndex >= _mediaItemIds.length) {
+      return ConcatenatingRemoveRangeResponse();
+    }
+    final end = request.endIndex > _mediaItemIds.length
+        ? _mediaItemIds.length
+        : request.endIndex;
+    final currentId = _currentMediaItemId;
+    _mediaItemIds.removeRange(request.startIndex, end);
+    if (currentId != null && _mediaItemIds.contains(currentId)) {
+      _index = _mediaItemIds.indexOf(currentId);
+    } else {
+      // The currently playing media item was itself removed. The platform
+      // keeps playing it, but its queue position no longer exists, so the
+      // index is clamped to the nearest surviving item.
+      _index = _mediaItemIds.isEmpty
+          ? null
+          : min(request.startIndex, _mediaItemIds.length - 1);
+    }
+    _broadcastPlaybackEvent();
     return ConcatenatingRemoveRangeResponse();
+  }
+
+  /// Recomputes [_index] from the identity of the currently playing media item
+  /// after the queue order changes, mirroring the native players.
+  void _syncIndexToQueue() {
+    final currentId = _currentMediaItemId;
+    if (currentId != null && _mediaItemIds.contains(currentId)) {
+      _index = _mediaItemIds.indexOf(currentId);
+    } else if (_mediaItemIds.isEmpty) {
+      _index = null;
+    } else if (_index == null || _index! >= _mediaItemIds.length) {
+      _index = _mediaItemIds.length - 1;
+    }
+    _broadcastPlaybackEvent();
+  }
+
+  String? get _currentMediaItemId =>
+      _index == null || _index! >= _mediaItemIds.length
+          ? null
+          : _mediaItemIds[_index!];
+
+  // Expands an audio source message tree into the flat sequence of indexed
+  // (leaf) media item ids, matching the order exposed by `player.sequence`.
+  List<String> _expandSequence(AudioSourceMessage message) {
+    final source = message;
+    if (source is ConcatenatingAudioSourceMessage) {
+      return source.children.expand(_expandSequence).toList();
+    } else if (source is LoopingAudioSourceMessage) {
+      return List.generate(source.count, (_) => _expandSequence(source.child))
+          .expand((ids) => ids)
+          .toList();
+    } else if (source is ClippingAudioSourceMessage) {
+      return [source.child.id];
+    } else if (source is IndexedAudioSourceMessage) {
+      return [source.id];
+    } else {
+      return const [];
+    }
   }
 
   void _broadcastPlaybackEvent() {

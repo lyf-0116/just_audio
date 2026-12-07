@@ -1,3 +1,12 @@
+## Unreleased
+
+* Fix `currentIndex`/`currentSource` drifting out of sync with the audible
+  item after playlist inserts, removals or moves. The index is now recomputed
+  by tracking the identity of the currently playing source, matching the
+  native ExoPlayer/AVQueuePlayer behaviour, so the highlighted item,
+  notification title, duration, "next" and loop-one stay consistent while
+  playback continues without reloading.
+
 ## 0.10.6
 
 * Support AGP 9.

@@ -961,8 +961,14 @@ class AudioPlayer {
   List<AudioSource> get audioSources => _playlist.children;
 
   Future<void> _broadcastSequence({bool sequenceChanged = true}) async {
+    final newSequence =
+        sequenceChanged ? _playlist.sequence : sequenceState.sequence;
+    final newCurrentIndex = sequenceChanged
+        ? _resolveCurrentIndexForSequence(newSequence)
+        : sequenceState.currentIndex;
     _sequenceStateSubject.add(sequenceState.copyWith(
-      sequence: sequenceChanged ? _playlist.sequence : sequenceState.sequence,
+      sequence: newSequence,
+      currentIndex: newCurrentIndex,
       shuffleIndices: _playlist.shuffleIndices,
     ));
     final shuffleIndicesLength = shuffleIndices.length;
@@ -978,6 +984,28 @@ class AudioPlayer {
     }
     // Allow this event to propagate to derived streams.
     await currentIndexStream.firstWhere((i) => i == sequenceState.currentIndex);
+  }
+
+  /// Recomputes [currentIndex] against [newSequence] by tracking the identity
+  /// of the currently playing [IndexedAudioSource], rather than assuming the
+  /// numeric index stays valid after items are inserted, removed or moved.
+  ///
+  /// This mirrors the behaviour of the native platform players (ExoPlayer on
+  /// Android and AVQueuePlayer on iOS/macOS) which keep playing the same media
+  /// item while adjusting its position in the queue. If the currently playing
+  /// source is no longer present in [newSequence] (e.g. it was itself removed),
+  /// the index is clamped to the nearest surviving item, matching the platform
+  /// behaviour. Returns `null` when the sequence is empty.
+  int? _resolveCurrentIndexForSequence(List<IndexedAudioSource> newSequence) {
+    if (newSequence.isEmpty) return null;
+    final currentSource = sequenceState.currentSource;
+    if (currentSource != null) {
+      final resolvedIndex = newSequence.indexOf(currentSource);
+      if (resolvedIndex != -1) return resolvedIndex;
+    }
+    final previousIndex = sequenceState.currentIndex;
+    if (previousIndex == null) return 0;
+    return min(previousIndex, newSequence.length - 1);
   }
 
   void _registerAudioSource(AudioSource source) {
